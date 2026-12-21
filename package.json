@@ -4,7 +4,7 @@
   "private": true,
   "description": "Multiplayer typing race game",
   "scripts": {
-    "install:all": "npm --prefix server install && npm --prefix client install",
+    "install:all": "npm --prefix server install --omit=dev && npm --prefix client install --include=dev",
     "build": "npm run install:all && npm --prefix client run build",
     "start": "node server/server.js",
     "dev:server": "npm --prefix server run start",

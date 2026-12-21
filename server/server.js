@@ -4,6 +4,8 @@ const path = require('path');
 const fs = require('fs');
 const { Server } = require('socket.io');
 const cors = require('cors');
+const { generateTypingText } = require('./utils/textGenerator');
+
 const app = express();
 const server = http.createServer(app);
 
@@ -18,94 +20,60 @@ app.get('/health', (req, res) => {
 
 const io = new Server(server, {
   cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
+    origin: '*',
+    methods: ['GET', 'POST']
   }
 });
 
-// In-memory room storage
+// In-memory room & leaderboard storage
 const rooms = {};
 const roomCodes = new Set();
+let quickMatchQueue = []; // [{ socket, name }]
+const globalLeaderboard = {
+  race: [], // { name, wpm, accuracy, mode, date }
+  az: []    // { name, timeMs, accuracy, date }
+};
 
-const commonWords = [
-  "the", "be", "to", "of", "and", "a", "in", "that", "have", "i",
-  "it", "for", "not", "on", "with", "he", "as", "you", "do", "at",
-  "this", "but", "his", "by", "from", "they", "we", "say", "her", "she",
-  "or", "an", "will", "my", "one", "all", "would", "there", "their", "what",
-  "so", "up", "out", "if", "about", "who", "get", "which", "go", "me"
-];
-
-const techWords = [
-  "algorithm", "variable", "function", "iterator", "asynchronous", "callback",
-  "promise", "declaration", "implementation", "architecture", "framework",
-  "compiler", "interpreter", "deployment", "repository", "deployment",
-  "container", "microservice", "monolith", "frontend", "backend", "fullstack",
-  "database", "endpoint", "serialization", "deserialization", "authentication",
-  "authorization", "middleware", "router", "middleware", "serialization"
-];
-
-const randomQuotes = [
-  "The only way to do great work is to love what you do.",
-  "Stay hungry, stay foolish.",
-  "In the middle of every difficulty lies opportunity.",
-  "Life is what happens when you're busy making other plans.",
-  "The future belongs to those who believe in the beauty of their dreams.",
-  "Ask not what your country can do for you — ask what you can do for your country.",
-  "The only limit to our realization of tomorrow will be our doubts of today.",
-  "Ask yourself if what you did today brought you closer to where you want to be tomorrow.",
-  "The only thing we have to fear is fear itself.",
-  "We become what we repeatedly do."
-];
-
-function getRandomItem(arr) {
-  return arr[Math.floor(Math.random() * arr.length)];
+function recordRaceScore({ name, wpm, accuracy, mode }) {
+  if (!wpm || wpm <= 0) return;
+  globalLeaderboard.race.push({
+    name: sanitizeName(name),
+    wpm: Math.round(wpm),
+    accuracy: Math.round((Number(accuracy) || 0) * 10) / 10,
+    mode: mode || 'race',
+    date: Date.now()
+  });
+  globalLeaderboard.race.sort((a, b) => b.wpm - a.wpm || b.accuracy - a.accuracy);
+  globalLeaderboard.race = globalLeaderboard.race.slice(0, 15);
 }
 
-function generateTypingText(settings) {
-  const { mode, difficulty, category } = settings;
-  
-  let words;
-  
-  if (category === 'tech') {
-    words = techWords;
-  } else if (category === 'quotes') {
-    words = randomQuotes;
-  } else {
-    words = commonWords;
-  }
-  
-  if (difficulty === 'easy') {
-    const count = mode === 'word' ? (mode === '25' ? 25 : mode === '50' ? 50 : 100) : 5;
-    const selected = Array.from({ length: count }, () => getRandomItem(words));
-    return selected.join(' ') + ' ';
-  } else if (difficulty === 'medium') {
-    const sentenceCount = 3 + Math.floor(Math.random() * 3);
-    const sentences = [];
-    for (let i = 0; i < sentenceCount; i++) {
-      const wordCount = 8 + Math.floor(Math.random() * 12);
-      const words = Array.from({ length: wordCount }, () => getRandomItem(words));
-      sentences.push(words.join(' '));
-    }
-    return sentences.join(' ') + ' ';
-  } else {
-    const paragraphCount = 2 + Math.floor(Math.random() * 2);
-    const paragraphs = [];
-    for (let i = 0; i < paragraphCount; i++) {
-      const sentenceCount = 4 + Math.floor(Math.random() * 4);
-      const sentences = [];
-      for (let j = 0; j < sentenceCount; j++) {
-        const wordCount = 6 + Math.floor(Math.random() * 8);
-        const words = Array.from({ length: wordCount }, () => getRandomItem(words));
-        sentences.push(words.join(' '));
-      }
-      paragraphs.push(sentences.join(' '));
-    }
-    return paragraphs.join(' \n ') + ' ';
-  }
+function recordAzScore({ name, timeMs, accuracy }) {
+  if (!timeMs || timeMs <= 0) return;
+  globalLeaderboard.az.push({
+    name: sanitizeName(name),
+    timeMs: Math.round(timeMs),
+    accuracy: Math.round((Number(accuracy) || 100) * 10) / 10,
+    date: Date.now()
+  });
+  globalLeaderboard.az.sort((a, b) => a.timeMs - b.timeMs || b.accuracy - a.accuracy);
+  globalLeaderboard.az = globalLeaderboard.az.slice(0, 15);
+}
+
+const DEFAULT_SETTINGS = {
+  mode: 'word',
+  wordCount: 25,
+  difficulty: 'easy',
+  category: 'tech',
+  timeLimit: 30
+};
+
+function sanitizeName(name) {
+  const cleaned = String(name || '').trim().slice(0, 20);
+  return cleaned || 'Player';
 }
 
 function generateRoomCode() {
-  const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const characters = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code;
   do {
     code = '';
@@ -117,153 +85,457 @@ function generateRoomCode() {
   return code;
 }
 
+function buildLeaderboard(room) {
+  const startTime = room.startedAt || Date.now();
+  return [...room.players]
+    .sort((a, b) => {
+      if (a.finished && b.finished) {
+        return (a.finishedAt || 0) - (b.finishedAt || 0);
+      }
+      if (a.finished !== b.finished) return a.finished ? -1 : 1;
+      if (b.progress !== a.progress) return b.progress - a.progress;
+      return b.wpm - a.wpm;
+    })
+    .map((p, index) => ({
+      position: index + 1,
+      id: p.id,
+      name: p.name,
+      wpm: p.wpm,
+      accuracy: p.accuracy,
+      progress: p.progress,
+      finished: p.finished,
+      timeTaken: p.finishedAt ? Math.max(1, Math.round((p.finishedAt - startTime) / 1000)) : null
+    }));
+}
+
+function cleanupRoomTimers(room) {
+  if (room && room.botTimer) {
+    clearInterval(room.botTimer);
+    room.botTimer = null;
+  }
+}
+
+function removePlayerFromRoom(socket, roomCode, action = 'leave') {
+  const room = rooms[roomCode];
+  if (!room) return;
+
+  const wasInRoom = room.players.some(p => p.id === socket.id);
+  if (!wasInRoom) return;
+
+  room.players = room.players.filter(p => p.id !== socket.id);
+  socket.leave(roomCode);
+  if (socket.roomCode === roomCode) {
+    socket.roomCode = null;
+  }
+
+  const hasHuman = room.players.some(p => !p.isBot);
+  if (room.players.length === 0 || !hasHuman) {
+    cleanupRoomTimers(room);
+    delete rooms[roomCode];
+    roomCodes.delete(roomCode);
+    return;
+  }
+
+  if (room.hostId === socket.id) {
+    const nextHuman = room.players.find(p => !p.isBot) || room.players[0];
+    room.hostId = nextHuman.id;
+  }
+
+  io.to(roomCode).emit('room_update', { room, action });
+}
+
 // Socket.io connection handling
 io.on('connection', (socket) => {
   console.log('User connected:', socket.id);
 
-  socket.on('create_room', (name) => {
+  socket.on('create_room', (rawName) => {
+    const name = sanitizeName(rawName);
     const roomCode = generateRoomCode();
     const room = {
       id: roomCode,
       hostId: socket.id,
-      players: [{ id: socket.id, name, ready: false, wpm: 0, accuracy: 0, progress: 0, finished: false, score: 0 }],
-      settings: null,
-      gameStatus: 'lobby'
+      players: [
+        {
+          id: socket.id,
+          name,
+          ready: false,
+          wpm: 0,
+          accuracy: 100,
+          progress: 0,
+          finished: false,
+          finishedAt: null
+        }
+      ],
+      settings: { ...DEFAULT_SETTINGS },
+      gameStatus: 'lobby',
+      startedAt: null,
+      typingText: ''
     };
     rooms[roomCode] = room;
     socket.join(roomCode);
+    socket.roomCode = roomCode;
+    socket.playerName = name;
     socket.emit('room_created', { roomCode, room });
   });
 
-  socket.on('join_room', ({ name, roomCode }) => {
+  socket.on('join_room', ({ name: rawName, roomCode: rawCode } = {}) => {
+    const roomCode = String(rawCode || '').trim().toUpperCase();
+    const name = sanitizeName(rawName);
     const room = rooms[roomCode];
+
     if (!room) {
-      socket.emit('error', 'Room not found');
+      socket.emit('room_error', 'Room not found. Check the code and try again.');
       return;
     }
     if (room.players.length >= 8) {
-      socket.emit('error', 'Room is full (max 8 players)');
+      socket.emit('room_error', 'Room is full (max 8 players).');
       return;
     }
     if (room.gameStatus !== 'lobby') {
-      socket.emit('error', 'Cannot join - game is already in progress');
+      socket.emit('room_error', 'Cannot join - game is already in progress.');
       return;
     }
+
+    // Avoid duplicate entry if same socket rejoins
+    if (!room.players.some(p => p.id === socket.id)) {
+      room.players.push({
+        id: socket.id,
+        name,
+        ready: false,
+        wpm: 0,
+        accuracy: 100,
+        progress: 0,
+        finished: false,
+        finishedAt: null
+      });
+    }
+
     socket.join(roomCode);
     socket.roomCode = roomCode;
     socket.playerName = name;
-    room.players.push({ id: socket.id, name, ready: false, wpm: 0, accuracy: 0, progress: 0, finished: false, score: 0 });
-    io.to(roomCode).emit('room_update', { room, action: 'join' });
+
     socket.emit('room_joined', { roomCode, room });
+    io.to(roomCode).emit('room_update', { room, action: 'join' });
   });
 
   socket.on('leave_room', (roomCode) => {
-    const room = rooms[roomCode];
-    if (!room) return;
-    room.players = room.players.filter(p => p.id !== socket.id);
-    socket.leave(roomCode);
-    io.to(roomCode).emit('room_update', { room, action: 'leave' });
-    if (room.players.length === 0) {
-      delete rooms[roomCode];
-      roomCodes.delete(roomCode);
-    }
+    quickMatchQueue = quickMatchQueue.filter(entry => {
+      if (entry.socket.id === socket.id) {
+        if (entry.botFallbackTimer) clearTimeout(entry.botFallbackTimer);
+        return false;
+      }
+      return true;
+    });
+    removePlayerFromRoom(socket, String(roomCode || socket.roomCode || '').trim().toUpperCase(), 'leave');
   });
 
-  socket.on('player_ready', (roomCode) => {
+  socket.on('quick_match', (rawName) => {
+    const name = sanitizeName(rawName);
+
+    // Find an existing public matchmaking room in lobby with < 8 players
+    const openRoom = Object.values(rooms).find(
+      r =>
+        r.isPublicMatchmaking &&
+        r.gameStatus === 'lobby' &&
+        r.players.length < 8 &&
+        !r.players.some(p => p.id === socket.id)
+    );
+
+    if (openRoom) {
+      openRoom.players.push({
+        id: socket.id,
+        name,
+        ready: false,
+        wpm: 0,
+        accuracy: 100,
+        progress: 0,
+        finished: false,
+        finishedAt: null
+      });
+
+      socket.join(openRoom.id);
+      socket.roomCode = openRoom.id;
+      socket.playerName = name;
+
+      socket.emit('room_joined', { roomCode: openRoom.id, room: openRoom });
+      io.to(openRoom.id).emit('room_update', { room: openRoom, action: 'join' });
+      return;
+    }
+
+    // Otherwise create a new public matchmaking room and put player in lobby waiting
+    const roomCode = generateRoomCode();
+    const room = {
+      id: roomCode,
+      hostId: socket.id,
+      isPublicMatchmaking: true,
+      players: [
+        {
+          id: socket.id,
+          name,
+          ready: false,
+          wpm: 0,
+          accuracy: 100,
+          progress: 0,
+          finished: false,
+          finishedAt: null
+        }
+      ],
+      settings: { ...DEFAULT_SETTINGS },
+      gameStatus: 'lobby',
+      startedAt: null,
+      typingText: ''
+    };
+
+    rooms[roomCode] = room;
+    socket.join(roomCode);
+    socket.roomCode = roomCode;
+    socket.playerName = name;
+
+    socket.emit('room_joined', { roomCode, room });
+  });
+
+  socket.on('cancel_quick_match', () => {
+    quickMatchQueue = quickMatchQueue.filter(entry => {
+      if (entry.socket.id === socket.id) {
+        if (entry.botFallbackTimer) clearTimeout(entry.botFallbackTimer);
+        return false;
+      }
+      return true;
+    });
+    socket.emit('quick_match_cancelled');
+  });
+
+  socket.on('player_ready', (rawCode) => {
+    const roomCode = String(rawCode || socket.roomCode || '').trim().toUpperCase();
     const room = rooms[roomCode];
-    if (!room) return;
+    if (!room || room.gameStatus !== 'lobby') return;
+
     const player = room.players.find(p => p.id === socket.id);
     if (!player) return;
-    player.ready = true;
+
+    player.ready = !player.ready;
     io.to(roomCode).emit('room_update', { room, action: 'ready_change' });
-    
-    // Check if all players are ready to start
-    const allReady = room.players.every(p => p.ready);
-    if (allReady && room.players.length >= 2 && room.gameStatus === 'lobby') {
-      io.to(roomCode).emit('start_enabled', true);
-    }
   });
 
-  socket.on('start_game', (roomCode, settings) => {
+  socket.on('update_settings', ({ roomCode: rawCode, settings } = {}) => {
+    const roomCode = String(rawCode || socket.roomCode || '').trim().toUpperCase();
     const room = rooms[roomCode];
-    if (!room || room.hostId !== socket.id) return;
-    
-    room.settings = settings;
-    room.gameStatus = 'countdown';
-    
-    // Generate typing text based on settings
-    const text = generateTypingText(settings);
+    if (!room || room.hostId !== socket.id || room.gameStatus !== 'lobby') return;
+
+    room.settings = {
+      ...room.settings,
+      ...settings,
+      wordCount: Number(settings?.wordCount) || room.settings.wordCount,
+      timeLimit: Number(settings?.timeLimit) || room.settings.timeLimit
+    };
+    io.to(roomCode).emit('room_update', { room, action: 'settings_change' });
+  });
+
+  socket.on('start_game', (rawCode, settings) => {
+    const roomCode = String(rawCode || socket.roomCode || '').trim().toUpperCase();
+    const room = rooms[roomCode];
+    if (!room || room.hostId !== socket.id || room.gameStatus !== 'lobby') return;
+
+    const allReady = room.players.every(p => p.ready);
+    if (!allReady) {
+      socket.emit('room_error', 'All players must be ready before starting.');
+      return;
+    }
+
+    const mergedSettings = {
+      ...DEFAULT_SETTINGS,
+      ...room.settings,
+      ...settings,
+      wordCount: Number(settings?.wordCount || room.settings?.wordCount) || 25,
+      timeLimit: Number(settings?.timeLimit || room.settings?.timeLimit) || 30
+    };
+
+    room.settings = mergedSettings;
+    room.gameStatus = 'playing';
+    room.startedAt = Date.now() + 3000; // 3 second countdown
+
+    const text = generateTypingText(mergedSettings);
     room.typingText = text;
-    
-    // Initialize player progress
+
     room.players.forEach(p => {
       p.progress = 0;
       p.wpm = 0;
-      p.accuracy = 0;
+      p.accuracy = 100;
       p.finished = false;
-      p.typedText = '';
-      p.currentIndex = 0;
-      p.mistakes = 0;
+      p.finishedAt = null;
     });
-    
-    io.to(roomCode).emit('game_start', { room, settings, text });
+
+    io.to(roomCode).emit('game_start', { room, settings: mergedSettings, text });
+
+    // Simulate any AI bot players in the room after the 3s countdown
+    cleanupRoomTimers(room);
+    const botPlayers = room.players.filter(p => p.isBot);
+    if (botPlayers.length > 0) {
+      room.botTimer = setInterval(() => {
+        if (!rooms[roomCode] || room.gameStatus !== 'playing') {
+          cleanupRoomTimers(room);
+          return;
+        }
+        const now = Date.now();
+        if (now < room.startedAt) return;
+
+        const elapsedSec = (now - room.startedAt) / 1000;
+        let updated = false;
+        botPlayers.forEach(bot => {
+          if (bot.finished) return;
+          const charsTyped = (bot.targetWpm * 5 * elapsedSec) / 60;
+          const pct = Math.min(100, Math.round((charsTyped / Math.max(1, text.length)) * 100));
+          bot.progress = pct;
+          bot.wpm = bot.targetWpm;
+          updated = true;
+
+          if (pct >= 100 && !bot.finished) {
+            bot.finished = true;
+            bot.finishedAt = now;
+            io.to(roomCode).emit('player_finished', {
+              room,
+              finishedPlayerId: bot.id,
+              leaderboard: buildLeaderboard(room)
+            });
+          }
+        });
+
+        if (updated) {
+          io.to(roomCode).emit('progress_update', { room });
+        }
+        if (room.players.every(p => p.finished)) {
+          room.gameStatus = 'finished';
+          cleanupRoomTimers(room);
+          io.to(roomCode).emit('game_over', {
+            room,
+            leaderboard: buildLeaderboard(room)
+          });
+        }
+      }, 300);
+    }
   });
 
-  socket.on('typing_progress', ({ roomCode, progress, wpm, accuracy, typedText, currentIndex, mistakes }) => {
+  socket.on('typing_progress', ({ roomCode: rawCode, progress, wpm, accuracy } = {}) => {
+    const roomCode = String(rawCode || socket.roomCode || '').trim().toUpperCase();
     const room = rooms[roomCode];
-    if (!room) return;
-    
+    if (!room || room.gameStatus !== 'playing') return;
+
     const player = room.players.find(p => p.id === socket.id);
     if (!player) return;
-    
-    player.progress = progress;
-    player.wpm = wpm;
-    player.accuracy = accuracy;
-    player.typedText = typedText;
-    player.currentIndex = currentIndex;
-    player.mistakes = mistakes;
-    
-    // Check if player finished
-    if (progress >= 100 && !player.finished) {
+
+    player.progress = Math.min(100, Math.max(0, Number(progress) || 0));
+    player.wpm = Math.max(0, Math.round(Number(wpm) || 0));
+    player.accuracy = Math.min(100, Math.max(0, Number(accuracy) || 0));
+
+    if (player.progress >= 100 && !player.finished) {
       player.finished = true;
       player.finishedAt = Date.now();
-      
-      // Determine winner
-      const finishedPlayers = room.players.filter(p => p.finished);
-      if (finishedPlayers.length === 1) {
-        io.to(roomCode).emit('player_finished', { room });
-      }
+      recordRaceScore({
+        name: player.name,
+        wpm: player.wpm,
+        accuracy: player.accuracy,
+        mode: room.settings?.mode === 'time' ? 'multiplayer-time' : 'multiplayer'
+      });
+      io.to(roomCode).emit('player_finished', {
+        room,
+        finishedPlayerId: player.id,
+        leaderboard: buildLeaderboard(room)
+      });
     }
-    
-    io.to(roomCode).emit('progress_update', { room, player: { ...player, id: player.id } });
+
+    io.to(roomCode).emit('progress_update', { room, player });
+
+    if (room.players.every(p => p.finished)) {
+      room.gameStatus = 'finished';
+      io.to(roomCode).emit('game_over', {
+        room,
+        leaderboard: buildLeaderboard(room)
+      });
+    }
+  });
+
+  socket.on('time_up', (rawCode) => {
+    const roomCode = String(rawCode || socket.roomCode || '').trim().toUpperCase();
+    const room = rooms[roomCode];
+    if (!room || room.gameStatus !== 'playing') return;
+    if (room.hostId !== socket.id) return;
+
+    room.gameStatus = 'finished';
+    io.to(roomCode).emit('game_over', {
+      room,
+      leaderboard: buildLeaderboard(room)
+    });
+  });
+
+  socket.on('play_again', (rawCode) => {
+    const roomCode = String(rawCode || socket.roomCode || '').trim().toUpperCase();
+    const room = rooms[roomCode];
+    if (!room) return;
+
+    cleanupRoomTimers(room);
+    room.gameStatus = 'lobby';
+    room.startedAt = null;
+    room.typingText = '';
+    room.players.forEach(p => {
+      p.ready = Boolean(p.isBot);
+      p.progress = 0;
+      p.wpm = 0;
+      p.accuracy = p.isBot ? 97.5 : 100;
+      p.finished = false;
+      p.finishedAt = null;
+    });
+
+    io.to(roomCode).emit('return_to_lobby', { room });
   });
 
   socket.on('disconnect', () => {
     console.log('User disconnected:', socket.id);
-    // Try to find and leave rooms
-    for (const [roomCode, room] of Object.entries(rooms)) {
-      if (room.players.some(p => p.id === socket.id)) {
-        room.players = room.players.filter(p => p.id !== socket.id);
-        io.to(roomCode).emit('room_update', { room, action: 'disconnect' });
-        if (room.players.length === 0) {
-          delete rooms[roomCode];
-          roomCodes.delete(roomCode);
-        }
-        break;
+    quickMatchQueue = quickMatchQueue.filter(entry => {
+      if (entry.socket.id === socket.id) {
+        if (entry.botFallbackTimer) clearTimeout(entry.botFallbackTimer);
+        return false;
       }
+      return true;
+    });
+    if (socket.roomCode) {
+      removePlayerFromRoom(socket, socket.roomCode, 'disconnect');
+      return;
+    }
+    for (const roomCode of Object.keys(rooms)) {
+      removePlayerFromRoom(socket, roomCode, 'disconnect');
     }
   });
 });
 
-// API: Get rooms list (for debugging)
+// API: Get active rooms summary
 app.get('/api/rooms', (req, res) => {
   const safeRooms = Object.fromEntries(
     Object.entries(rooms).map(([k, v]) => [
       k,
-      { ...v, players: v.players.map(p => ({ id: p.id, name: p.name, ready: p.ready })) },
+      {
+        id: v.id,
+        gameStatus: v.gameStatus,
+        playerCount: v.players.length,
+        players: v.players.map(p => ({ id: p.id, name: p.name, ready: p.ready }))
+      }
     ])
   );
   res.json({ rooms: safeRooms });
+});
+
+// API: Leaderboard (Global Race/Practice & A-Z Sprint)
+app.get('/api/leaderboard', (req, res) => {
+  res.json(globalLeaderboard);
+});
+
+app.post('/api/leaderboard', (req, res) => {
+  const { type, name, wpm, accuracy, mode, timeMs } = req.body || {};
+  if (type === 'az') {
+    recordAzScore({ name, timeMs, accuracy });
+  } else {
+    recordRaceScore({ name, wpm, accuracy, mode });
+  }
+  res.json(globalLeaderboard);
 });
 
 // Serve the built React client (single-service deployment)

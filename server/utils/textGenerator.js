@@ -3,79 +3,93 @@ const commonWords = [
   "it", "for", "not", "on", "with", "he", "as", "you", "do", "at",
   "this", "but", "his", "by", "from", "they", "we", "say", "her", "she",
   "or", "an", "will", "my", "one", "all", "would", "there", "their", "what",
-  "so", "up", "out", "if", "about", "who", "get", "which", "go", "me"
+  "so", "up", "out", "if", "about", "who", "get", "which", "go", "me",
+  "when", "make", "can", "like", "time", "no", "just", "him", "know", "take",
+  "people", "into", "year", "your", "good", "some", "could", "them", "see", "other",
+  "than", "then", "now", "look", "only", "come", "its", "over", "think", "also"
 ];
 
 const techWords = [
   "algorithm", "variable", "function", "iterator", "asynchronous", "callback",
   "promise", "declaration", "implementation", "architecture", "framework",
-  "compiler", "interpreter", "deployment", "repository", "deployment",
-  "container", "microservice", "monolith", "frontend", "backend", "fullstack",
+  "compiler", "interpreter", "deployment", "repository", "container",
+  "microservice", "monolith", "frontend", "backend", "fullstack",
   "database", "endpoint", "serialization", "deserialization", "authentication",
-  "authorization", "middleware", "router", "middleware", "serialization"
+  "authorization", "middleware", "router", "websocket", "typescript", "component"
 ];
 
 const randomQuotes = [
   "The only way to do great work is to love what you do.",
   "Stay hungry, stay foolish.",
   "In the middle of every difficulty lies opportunity.",
-  "Life is what happens when you're busy making other plans.",
+  "Life is what happens when you are busy making other plans.",
   "The future belongs to those who believe in the beauty of their dreams.",
-  "Ask not what your country can do for you — ask what you can do for your country.",
   "The only limit to our realization of tomorrow will be our doubts of today.",
   "Ask yourself if what you did today brought you closer to where you want to be tomorrow.",
   "The only thing we have to fear is fear itself.",
-  "We become what we repeatedly do."
+  "We become what we repeatedly do.",
+  "Simplicity is the soul of efficiency."
+];
+
+const codeSnippets = [
+  "const sum = (arr) => arr.reduce((a, b) => a + b, 0);",
+  "function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }",
+  "const res = await fetch('/api/rooms'); const data = await res.json();",
+  "for (let i = 0; i < items.length; i++) { console.log(items[i]); }",
+  "def binary_search(nums, target): lo, hi = 0, len(nums) - 1",
+  "export type User = { id: string; name: string; active: boolean };",
+  "const unique = [...new Set(values)].filter(Boolean).sort();"
 ];
 
 function getRandomItem(arr) {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
-function generateTypingText(settings) {
-  const { mode, difficulty, category } = settings;
-  
-  let words;
-  
-  if (category === 'tech') {
-    words = techWords;
-  } else if (category === 'quotes') {
-    words = randomQuotes;
-  } else {
-    words = commonWords;
+function generateTypingText(settings = {}) {
+  const mode = settings.mode || 'word';
+  const difficulty = settings.difficulty || 'easy';
+  const category = settings.category || 'tech';
+  const targetWordCount = mode === 'time' ? 100 : (Number(settings.wordCount) || 25);
+
+  if (category === 'code') {
+    const count = difficulty === 'easy' ? 1 : difficulty === 'medium' ? 2 : 3;
+    const selected = Array.from({ length: count }, () => getRandomItem(codeSnippets));
+    return selected.join(' ');
   }
-  
-  if (difficulty === 'easy') {
-    // Common words, 5-8 words
-    const count = mode === 'word' ? (mode === '25' ? 25 : mode === '50' ? 50 : 100) : 5;
-    const selected = Array.from({ length: count }, () => getRandomItem(words));
-    return selected.join(' ') + ' ';
-  } else if (difficulty === 'medium') {
-    // Sentences, 3-5 sentences
-    const sentenceCount = 3 + Math.floor(Math.random() * 3);
-    const sentences = [];
-    for (let i = 0; i < sentenceCount; i++) {
-      const wordCount = 8 + Math.floor(Math.random() * 12);
-      const words = Array.from({ length: wordCount }, () => getRandomItem(words));
-      sentences.push(words.join(' '));
+
+  if (category === 'quotes') {
+    const selectedQuotes = [];
+    let currentWords = 0;
+    const maxQuotes = difficulty === 'easy' ? 2 : difficulty === 'medium' ? 3 : 5;
+    while (selectedQuotes.length < maxQuotes && currentWords < targetWordCount) {
+      const quote = getRandomItem(randomQuotes);
+      selectedQuotes.push(quote);
+      currentWords += quote.split(/\s+/).length;
     }
-    return sentences.join(' ') + ' ';
-  } else {
-    // Hard: paragraphs with punctuation/numbers
-    const paragraphCount = 2 + Math.floor(Math.random() * 2);
-    const paragraphs = [];
-    for (let i = 0; i < paragraphCount; i++) {
-      const sentenceCount = 4 + Math.floor(Math.random() * 4);
-      const sentences = [];
-      for (let j = 0; j < sentenceCount; j++) {
-        const wordCount = 6 + Math.floor(Math.random() * 8);
-        const words = Array.from({ length: wordCount }, () => getRandomItem(words));
-        sentences.push(words.join(' '));
+    return selectedQuotes.join(' ');
+  }
+
+  const wordPool = category === 'tech' ? techWords : commonWords;
+  const generated = [];
+
+  for (let i = 0; i < targetWordCount; i++) {
+    let word = getRandomItem(wordPool);
+    if (difficulty === 'medium' && (i === 0 || Math.random() < 0.12)) {
+      word = word.charAt(0).toUpperCase() + word.slice(1);
+    } else if (difficulty === 'hard') {
+      if (i === 0 || Math.random() < 0.18) {
+        word = word.charAt(0).toUpperCase() + word.slice(1);
       }
-      paragraphs.push(sentences.join(' '));
+      if (i > 0 && i % 9 === 0) {
+        word += ',';
+      } else if (i > 0 && i % 15 === 0) {
+        word += '.';
+      }
     }
-    return paragraphs.join(' \n ') + ' ';
+    generated.push(word);
   }
+
+  return generated.join(' ');
 }
 
 module.exports = { generateTypingText, commonWords, techWords, randomQuotes };
